@@ -52,16 +52,36 @@ jobs:
           echo "zip=OpenClicky-AyOs-$VERSION-build$BUILD.zip" >> "$GITHUB_OUTPUT"
 
       - name: Build the app (Release, Apple Silicon, unsigned)
+        id: build
         working-directory: macos/OpenClicky
-        shell: bash # pipefail, so a failed xcodebuild fails the step (see tests.yml)
+        shell: bash # pipefail, so a failed xcodebuild fails the command (see tests.yml)
         run: |
-          xcodebuild -project OpenClicky.xcodeproj -scheme OpenClicky -configuration Release \
-            -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=- \
-            build 2>&1 | tee build.log | tail -5
+          build() {
+            xcodebuild -project OpenClicky.xcodeproj -scheme OpenClicky -configuration Release \
+              -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
+              ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+              MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+              CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=- \
+              "$@" build 2>&1 | tee -a build.log | tail -5
+          }
+          # Diagnostics as ::error:: / ::warning:: lines, so they show up as annotations on the check.
+          report() {
+            grep -E "error:|Stack dump|Segmentation fault|Abort trap|failed with a nonzero exit code" build.log \
+              | grep -v "^warning" | sort -u | head -25 | sed 's/^/::error::/' || true
+          }
+          if build; then
+            echo "optimized=yes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          report
+          # The upstream CI only builds Debug; the optimized Release compile failed on this runner's
+          # Xcode (first seen 2026-12-07 with no "file: error:" line, so likely a compiler crash).
+          # Retry the same Release build without the optimizer: same code paths (no DEBUG flag), just
+          # unoptimized, which is fine for a personal test build.
+          echo "::warning::Optimized Release build failed; retrying without optimization."
+          build SWIFT_OPTIMIZATION_LEVEL=-Onone SWIFT_COMPILATION_MODE=singlefile || { report; exit 1; }
+          echo "optimized=no" >> "$GITHUB_OUTPUT"
 
       - name: Remove Prasanth's update feed
         working-directory: macos/OpenClicky
@@ -102,15 +122,6 @@ jobs:
             build/DerivedData/Build/Products/Release/OpenClicky.app \
             "build/export/${{ steps.version.outputs.zip }}"
           ls -la build/export
-
-      - name: Show the errors when the build failed
-        if: failure()
-        working-directory: macos/OpenClicky
-        # As ::error:: lines, so they show up as annotations on the check (readable without the log).
-        run: |
-          grep -E "(: error:|^error:|xcodebuild: error)" build.log 2>/dev/null | sort -u | head -30 \
-            | sed 's/^/::error::/' || true
-          tail -15 build.log 2>/dev/null | sed 's/^/::warning::/' || true
 
       - name: Keep the zip on this run's page
         uses: actions/upload-artifact@v4
