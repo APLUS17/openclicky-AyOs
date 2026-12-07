@@ -1,0 +1,139 @@
+name: ayos-mac-build
+
+# AyOs Clicky: builds the Mac app on GitHub's own Mac, so no Xcode is needed on Ayo's laptop.
+#
+#   - On a pull request: builds the app and keeps the zip as a download on the run's page (Artifacts).
+#   - On a push to main (including "Sync fork" with Prasanth's updates) or "Run workflow" by hand:
+#     builds the app and publishes the zip on this fork's Releases page.
+#
+# The app is ad-hoc signed (no Apple developer account), so macOS asks for "Open Anyway" the first
+# time and may ask for permissions again after each new version.
+#
+# Prasanth's update feed is removed from every build: OpenClicky's updater (AppUpdater.swift) starts
+# nothing when SUFeedURL is missing, so this app never replaces itself with an upstream release.
+# The build fails if any trace of the upstream feed is left in the app.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/ayos-mac-build.yml"
+      - "macos/**"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ayos-mac-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Only Ayo's fork runs this; the upstream repository has its own release process.
+    if: github.repository != 'prasanthsasikumar/openclicky'
+    # Same image as tests.yml: the offline dictation engine needs macOS 26's SDK.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the build number is the commit count, as in release.sh
+
+      - name: Work out the version
+        id: version
+        run: |
+          VERSION="$(tr -d '[:space:]' < macos/OpenClicky/VERSION)"
+          BUILD="$(git rev-list --count HEAD)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "tag=ayos-v$VERSION-build$BUILD" >> "$GITHUB_OUTPUT"
+          echo "zip=OpenClicky-AyOs-$VERSION-build$BUILD.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Build the app (Release, Apple Silicon, unsigned)
+        working-directory: macos/OpenClicky
+        shell: bash # pipefail, so a failed xcodebuild fails the step (see tests.yml)
+        run: |
+          xcodebuild -project OpenClicky.xcodeproj -scheme OpenClicky -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=- \
+            build 2>&1 | tee build.log | tail -5
+
+      - name: Remove Prasanth's update feed
+        working-directory: macos/OpenClicky
+        run: |
+          PLIST="build/DerivedData/Build/Products/Release/OpenClicky.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Delete :SUPublicEDKey" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Set :SUEnableAutomaticChecks false" "$PLIST" || true
+          if plutil -convert xml1 -o - "$PLIST" | grep -Eqi "SUFeedURL|SUPublicEDKey|appcast|prasanthsasikumar"; then
+            echo "::error::The upstream update feed is still in the app's Info.plist; refusing to ship it."
+            exit 1
+          fi
+          echo "Update feed removed."
+
+      - name: Sign the app ad hoc (no Apple account)
+        working-directory: macos/OpenClicky
+        run: |
+          APP="build/DerivedData/Build/Products/Release/OpenClicky.app"
+          SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+          # Inside out: Sparkle's helpers, then loose libraries, then frameworks, then the app.
+          for nested in \
+            "$SPARKLE/Versions/B/XPCServices/Installer.xpc" \
+            "$SPARKLE/Versions/B/XPCServices/Downloader.xpc" \
+            "$SPARKLE/Versions/B/Autoupdate" \
+            "$SPARKLE/Versions/B/Updater.app"; do
+            [[ -e "$nested" ]] && codesign --force --sign - "$nested"
+          done
+          find "$APP/Contents/Frameworks" -maxdepth 1 -name "*.dylib" -exec codesign --force --sign - {} \;
+          find "$APP/Contents/Frameworks" -maxdepth 1 -name "*.framework" -exec codesign --force --sign - {} \;
+          codesign --force --sign - --entitlements OpenClicky/OpenClicky.entitlements "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Zip it
+        working-directory: macos/OpenClicky
+        run: |
+          mkdir -p build/export
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/DerivedData/Build/Products/Release/OpenClicky.app \
+            "build/export/${{ steps.version.outputs.zip }}"
+          ls -la build/export
+
+      - name: Show the errors when the build failed
+        if: failure()
+        working-directory: macos/OpenClicky
+        run: |
+          grep -E ": error:" build.log 2>/dev/null | sort -u | head -40 || true
+
+      - name: Keep the zip on this run's page
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.zip }}
+          path: macos/OpenClicky/build/export/${{ steps.version.outputs.zip }}
+          retention-days: 14
+
+      - name: Publish it on the Releases page
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          ZIP="macos/OpenClicky/build/export/${{ steps.version.outputs.zip }}"
+          cat > notes.md <<EOF
+          AyOs Clicky build of OpenClicky ${{ steps.version.outputs.version }} (build ${{ steps.version.outputs.build }}, commit ${GITHUB_SHA::7}).
+
+          - Apple Silicon only. Not signed by Apple: the first time, open it from Applications, then
+            System Settings > Privacy & Security > Open Anyway.
+          - Does not update itself. New versions appear here after each build.
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "AyOs Clicky ${{ steps.version.outputs.version }} (build ${{ steps.version.outputs.build }})" \
+              --notes-file notes.md --prerelease
+          fi
