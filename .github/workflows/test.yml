@@ -84,6 +84,8 @@ jobs:
           retention-days: 7
 
   linux-client:
+    # AyOs fork: Mac only. Runs on Prasanth's repository, not on this fork.
+    if: github.repository == 'prasanthsasikumar/openclicky'
     # The Linux client (linux/, docs/linux.md). Its X11 tests start their own Xvfb and press keys
     # through XTEST on it; the tests that need the offline models or a real key skip themselves here.
     runs-on: ubuntu-24.04
@@ -102,6 +104,8 @@ jobs:
       - run: .venv/bin/python -m pytest -q
 
   windows-client:
+    # AyOs fork: Mac only. Runs on Prasanth's repository, not on this fork.
+    if: github.repository == 'prasanthsasikumar/openclicky'
     # The Windows client (windows/). Building the solution compiles the WPF app too, which only builds
     # on Windows; the Core tests include the PATH / PATHEXT / npm-shim ones that assume Windows paths.
     runs-on: windows-latest
